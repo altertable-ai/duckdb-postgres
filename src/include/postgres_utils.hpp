@@ -35,7 +35,7 @@ struct PostgresTypeData {
 struct PostgresTypeConfig {
 	bool array_as_varchar = false;
 	bool numeric_as_varchar = false;
-	bool numeric_nan_as_null = true;
+	bool numeric_nan_as_null = false;
 
 	static PostgresTypeConfig FromContext(optional_ptr<ClientContext> context);
 };
@@ -89,6 +89,9 @@ enum class PostgresUseCtidScan : uint8_t { DEFAULT, ENABLED, DISABLED };
 class PostgresUtils {
 public:
 	static PGconn *PGConnect(const string &dsn, const string &attach_path);
+	//! The error message of a failed result (or of the connection if there is no result) - without the excerpt
+	//! of the query that libpq adds for errors with a position, as the query can contain the values of filters
+	static string GetErrorMessage(PGresult *result, PGconn *conn);
 
 	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
 	static bool StalenessQueryEnabled(ClientContext &context);

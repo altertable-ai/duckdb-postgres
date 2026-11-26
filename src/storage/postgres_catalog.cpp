@@ -27,6 +27,9 @@
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
 #include "postgres_connection_string.hpp"
@@ -124,7 +127,25 @@ bool PostgresCatalog::SupportsPushdown(const QueryNode &node) {
 	return PostgresCheckPushdown(remote_pushdown_enabled, capabilities, node, "query");
 }
 
+static bool PostgresIsCreateTableAs(const SQLStatement &statement) {
+	if (statement.type != StatementType::CREATE_STATEMENT) {
+		return false;
+	}
+	auto &info = *statement.Cast<CreateStatement>().info;
+	return info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query;
+}
+
 bool PostgresCatalog::SupportsPushdown(const SQLStatement &statement) {
+	if (remote_pushdown_enabled && PostgresIsCreateTableAs(statement) &&
+	    !Settings::Get<DefaultCollationSetting>(GetDatabase()).empty()) {
+		// DuckDB compares the strings in the query with the collation - the statement is executed locally then,
+		// the query is pushed down on its own (and executed locally as well)
+		if (PostgresConnection::DebugPrintQueries()) {
+			Printer::Print("Remote pushdown: statement not supported, default_collation is set: " +
+			               statement.ToString());
+		}
+		return false;
+	}
 	return PostgresCheckPushdown(remote_pushdown_enabled, capabilities, statement, "statement");
 }
 
@@ -185,7 +206,7 @@ static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
 
 //! Whether a query is a plain scan of a single table - when parallel scans are possible, those are executed through
 //! a regular (parallel) table scan, which pushes down projections and simple filters as well
-static bool PostgresIsTrivialQuery(const QueryNode &node, const identifier_set_t &cte_names) {
+static bool PostgresIsTrivialQuery(const QueryNode &node) {
 	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
 		return false;
 	}
@@ -202,7 +223,7 @@ static bool PostgresIsTrivialQuery(const QueryNode &node, const identifier_set_t
 		return false;
 	}
 	auto &base = select.from_table->Cast<BaseTableRef>();
-	if (base.sample || cte_names.count(base.Table()) > 0) {
+	if (base.sample) {
 		return false;
 	}
 	for (auto &expr : select.select_list) {
@@ -212,6 +233,18 @@ static bool PostgresIsTrivialQuery(const QueryNode &node, const identifier_set_t
 		}
 	}
 	return !select.where_clause || PostgresIsSimpleFilter(*select.where_clause);
+}
+
+static bool PostgresIsDML(const QueryNode &node) {
+	switch (node.type) {
+	case QueryNodeType::UPDATE_QUERY_NODE:
+	case QueryNodeType::DELETE_QUERY_NODE:
+	case QueryNodeType::INSERT_QUERY_NODE:
+	case QueryNodeType::MERGE_QUERY_NODE:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static bool PostgresIsDMLWithoutReturning(const QueryNode &node) {
@@ -237,11 +270,16 @@ static unique_ptr<TableRef> PostgresExecuteLocally(unique_ptr<QueryNode> node) {
 
 unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) {
 	// bind the query locally to figure out the result types and names DuckDB would produce
-	identifier_set_t cte_names;
-	PostgresSQLWriter::CollectCTENames(*node, cte_names);
 	auto local_node = node->Copy();
-	PostgresSQLWriter::QualifyTables(*local_node, GetName(), cte_names);
-	if (parallel_scans_supported && PostgresIsTrivialQuery(*node, cte_names)) {
+	PostgresSQLWriter::QualifyTables(*local_node, GetName());
+	if (parallel_scans_supported && PostgresIsTrivialQuery(*node)) {
+		return PostgresExecuteLocally(std::move(local_node));
+	}
+	if (!Settings::Get<DefaultCollationSetting>(context).empty()) {
+		// DuckDB compares strings with the collation
+		if (PostgresConnection::DebugPrintQueries()) {
+			Printer::Print("Remote pushdown: executing locally, default_collation is set");
+		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}
 	BoundStatement bound;
@@ -283,6 +321,10 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("preliminary_queries"),
 		    ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, std::move(preliminary_values)))));
 	}
+	// let DuckDB check that the transaction can read from / write to the database
+	args.push_back(make_uniq<ComparisonExpression>(
+	    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("modifies_database"),
+	    ConstantExpression::FromValue(Value::BOOLEAN(PostgresIsDML(*node)))));
 	if (PostgresIsDMLWithoutReturning(*node)) {
 		// the statement yields the number of changed rows
 		args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
@@ -343,6 +385,8 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	}
 	// the statement can depend on the preliminary queries (e.g. INSERT into a table that is created by them)
 	named_parameter("prepare", Value::BOOLEAN(false));
+	// let DuckDB check that the transaction can write to the database
+	named_parameter("modifies_database", Value::BOOLEAN(true));
 	// remove the catalog entries that are modified by the statement from the cache
 	for (auto &invalidation : query.invalidations) {
 		InvalidateCacheEntry(context, invalidation);
@@ -569,7 +613,7 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			return entry;
 		case OnCreateConflict::ERROR_ON_CONFLICT:
 		default:
-			throw BinderException("Failed to create schema \"%s\": schema already exists",
+			throw BinderException("Failed to create schema %s: schema already exists",
 			                      info.GetQualifiedName().Schema());
 		}
 	}

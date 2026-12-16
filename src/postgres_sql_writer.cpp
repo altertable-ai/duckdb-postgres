@@ -2851,9 +2851,10 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 			auto ordering = PostgresGetStringOrdering(ordered_type);
 			if (ordering == PostgresStringOrdering::NONE) {
 				keys.push_back(WriteOrderingKey(*order.expression));
-			} else if (!is_select || has_distinct) {
+			} else if (!is_select || has_distinct || !ordered) {
 				// a set operation can only be ordered by its result columns, with DISTINCT the ORDER BY expressions
-				// must appear in the select list - neither allows pinning the collation
+				// must appear in the select list - neither allows pinning the collation. Neither does a position into
+				// a star expansion, whose expression is unknown
 				throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
 			} else {
 				// a position / alias cannot be combined with a collation - order by the referenced expression

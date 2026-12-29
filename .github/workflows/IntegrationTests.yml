@@ -96,7 +96,7 @@ jobs:
         key: ${{ steps.cache_key.outputs.value }}
 
     - name: Setup Postgres
-      uses: ./.github/actions/setup-postgres
+      uses: ikalnytskyi/action-setup-postgres@v9
       with:
         postgres-version: 17
         ssl: false
@@ -123,8 +123,8 @@ jobs:
     strategy:
       matrix:
         postgres:
-        - name: pg-14
-          version: 14
+        - name: pg-15
+          version: 15
         - name: pg-18
           version: 18
 
@@ -179,7 +179,7 @@ jobs:
         make release
 
     - name: Setup Postgres
-      uses: ./.github/actions/setup-postgres
+      uses: ikalnytskyi/action-setup-postgres@v9
       with:
         postgres-version: ${{ matrix.postgres.version }}
         ssl: true
@@ -346,7 +346,7 @@ jobs:
         key: ${{ steps.cache_key.outputs.value }}
 
     - name: Setup Postgres
-      uses: ./.github/actions/setup-postgres
+      uses: ikalnytskyi/action-setup-postgres@v9
       with:
         postgres-version: 17
         ssl: true
@@ -458,7 +458,7 @@ jobs:
         key: ${{ steps.cache_key.outputs.value }}
 
     - name: Setup Postgres
-      uses: ikalnytskyi/action-setup-postgres@v8
+      uses: ikalnytskyi/action-setup-postgres@v9
       with:
         postgres-version: '17'
         username: 'postgres'
